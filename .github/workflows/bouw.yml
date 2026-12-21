@@ -1,0 +1,149 @@
+name: Bouw NEXUS-app
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: bouw
+  cancel-in-progress: false
+
+jobs:
+  bouw:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      VERSION_CODE: ${{ github.run_number }}
+    outputs:
+      heeftRelease: ${{ steps.sleutel.outputs.echte }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Bronbestanden uitpakken
+        run: |
+          rm -rf src
+          mkdir src
+          unzip -q -o app-bron.zip -d src
+          ls -la src
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Ondertekeningssleutel klaarzetten
+        id: sleutel
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASS" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/nexus.jks"
+            echo "KEYSTORE_FILE=$RUNNER_TEMP/nexus.jks" >> "$GITHUB_ENV"
+            echo "echte=ja" >> "$GITHUB_OUTPUT"
+          else
+            echo "echte=nee" >> "$GITHUB_OUTPUT"
+            echo "Geen sleutel ingesteld: alleen een testversie wordt gebouwd."
+          fi
+
+      - name: Testversie bouwen
+        working-directory: src
+        run: gradle --no-daemon --stacktrace assembleDebug
+
+      - name: Echte versie bouwen (ondertekend)
+        if: steps.sleutel.outputs.echte == 'ja'
+        working-directory: src
+        env:
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
+        run: gradle --no-daemon --stacktrace assembleRelease
+
+      - name: Controle van het pakket (naam, versie, icoon)
+        run: |
+          AAPT=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -1)
+          APK=$(ls src/app/build/outputs/apk/debug/*.apk | head -1)
+          "$AAPT" dump badging "$APK" | grep -E "^package|launchable-activity|application-icon-640|application-label:" || true
+          "$AAPT" dump badging "$APK" | grep -q "package: name='be.nexus.app'" 
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: debug-apk
+          path: src/app/build/outputs/apk/debug/*.apk
+
+      - uses: actions/upload-artifact@v4
+        if: steps.sleutel.outputs.echte == 'ja'
+        with:
+          name: release-apk
+          path: src/app/build/outputs/apk/release/*.apk
+
+  test:
+    needs: bouw
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Testscript uitpakken
+        run: |
+          mkdir src
+          unzip -q -o app-bron.zip emulator-test.sh -d src
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: debug-apk
+          path: dist
+
+      - name: KVM aanzetten
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Emulator starten en NEXUS testen
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: bash src/emulator-test.sh dist/app-debug.apk
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: emulator-uitslag
+          path: |
+            log.txt
+            scherm.png
+          if-no-files-found: ignore
+
+  publiceer:
+    needs: [bouw, test]
+    if: needs.bouw.outputs.heeftRelease == 'ja'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-apk
+          path: dist
+
+      - name: Release maken
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NR: ${{ github.run_number }}
+        run: |
+          cp dist/*.apk NEXUS.apk
+          gh release create "build-$NR" NEXUS.apk \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "NEXUS-app build $NR" \
+            --notes "NEXUS Android-app, build $NR. Download NEXUS.apk en installeer." \
+            --latest
