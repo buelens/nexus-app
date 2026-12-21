@@ -147,3 +147,46 @@ jobs:
             --title "NEXUS-app build $NR" \
             --notes "NEXUS Android-app, build $NR. Download NEXUS.apk en installeer." \
             --latest
+  updatetest:
+    needs: [publiceer]
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Vorige release ophalen
+        id: vorige
+        run: |
+          mkdir -p src dist
+          unzip -q -o app-bron.zip update-test.sh -d src
+          TAGS=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 3 --json tagName --jq '.[].tagName')
+          echo "$TAGS"
+          PREV=$(echo "$TAGS" | sed -n '2p')
+          if [ -z "$PREV" ]; then
+            echo "heeftVorige=nee" >> "$GITHUB_OUTPUT"
+            echo "Geen vorige release: update-test wordt overgeslagen."
+          else
+            gh release download "$PREV" --repo "$GITHUB_REPOSITORY" --pattern NEXUS.apk --dir dist
+            echo "heeftVorige=ja" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: KVM aanzetten
+        if: steps.vorige.outputs.heeftVorige == 'ja'
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Update-test in emulator
+        if: steps.vorige.outputs.heeftVorige == 'ja'
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: bash src/update-test.sh dist/NEXUS.apk
